@@ -256,6 +256,10 @@ pub struct ReplayPlayer {
     pub name: String,
     pub race: String,
     pub uid: Option<u32>,
+    /// 0 = 参战玩家，非 0 = 观察者
+    pub observe: u8,
+    /// 0 = 未知，1 = 胜，2 = 负，3 = 平
+    pub result: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -284,8 +288,16 @@ pub fn parse_details(path: &Path) -> Result<Details, String> {
                 .and_then(|t| get(t, 4))
                 .and_then(as_u64)
                 .map(|v| v as u32);
+            let observe = get(p, 7).and_then(as_u64).unwrap_or(0) as u8;
+            let result = get(p, 8).and_then(as_u64).unwrap_or(0) as u8;
             if !name.is_empty() {
-                players.push(ReplayPlayer { name, race, uid });
+                players.push(ReplayPlayer {
+                    name,
+                    race,
+                    uid,
+                    observe,
+                    result,
+                });
             }
         }
     }
@@ -311,13 +323,55 @@ pub fn account_uid_from_path(p: &Path) -> Option<u32> {
     None
 }
 
+fn replay_root() -> Option<PathBuf> {
+    let docs = std::env::var("USERPROFILE").ok()?;
+    Some(
+        PathBuf::from(docs)
+            .join("Documents")
+            .join("StarCraft II")
+            .join("Accounts"),
+    )
+}
+
 /// 找到最近修改的 .SC2Replay（在 文档\StarCraft II\Accounts\*\*\Replays 下递归查）
 pub fn latest_replay() -> Option<(PathBuf, SystemTime)> {
-    let docs = std::env::var("USERPROFILE").ok()?;
-    let root = PathBuf::from(docs).join("Documents").join("StarCraft II").join("Accounts");
+    let root = replay_root()?;
     let mut best: Option<(PathBuf, SystemTime)> = None;
     walk(&root, 0, &mut best);
     best
+}
+
+/// 枚举本地所有 .SC2Replay 文件（用于建立历史交手战绩表）
+pub fn all_replays() -> Vec<PathBuf> {
+    let root = match replay_root() {
+        Some(r) => r,
+        None => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    walk_all(&root, 0, &mut out);
+    out
+}
+
+fn walk_all(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 6 {
+        return;
+    }
+    let rd = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let md = match e.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if md.is_dir() {
+            walk_all(&p, depth + 1, out);
+        } else if p.extension().map(|x| x.eq_ignore_ascii_case("SC2Replay")) == Some(true) {
+            out.push(p);
+        }
+    }
 }
 
 fn walk(dir: &Path, depth: usize, best: &mut Option<(PathBuf, SystemTime)>) {

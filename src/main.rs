@@ -23,6 +23,7 @@ const WM_APP_ALERT: UINT = WM_APP + 1;
 const WM_APP_TICK: UINT = WM_APP + 2;
 const WM_APP_REFRESH: UINT = WM_APP + 3;
 const WM_APP_TOAST: UINT = WM_APP + 4;
+const WM_APP_STATS_DONE: UINT = WM_APP + 5;
 
 const ID_SELF: i32 = 1001;
 const ID_AUTO: i32 = 1002;
@@ -36,6 +37,7 @@ const ID_HINT: i32 = 1015;
 const ID_TEST: i32 = 1017;
 const ID_HK_MARK: i32 = 1018;
 const ID_HK_TEST: i32 = 1019;
+const ID_STATS: i32 = 1020;
 
 const HK_MARK: i32 = 1;
 const HK_ESC: i32 = 2;
@@ -79,6 +81,8 @@ struct AppState {
     mem_uids: Vec<(String, u32)>,
     /// 浮窗要显示的文字行
     toast: Vec<String>,
+    /// 本地历史录像统计表（用于开局显示交手次数与胜率）
+    stats: store::StatsDb,
 }
 
 static STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
@@ -103,6 +107,7 @@ fn st() -> &'static Mutex<AppState> {
             game_running: false,
             mem_uids: Vec::new(),
             toast: Vec::new(),
+            stats: store::load_stats(),
         })
     })
 }
@@ -369,7 +374,7 @@ unsafe fn show_toast() {
     };
     let h = 26 + (n as i32) * 34;
     let sw = GetSystemMetrics(SM_CXSCREEN);
-    let w = 520;
+    let w = 580;
     let x = sw - w - 24;
     let y = 60;
     SetWindowPos(hw, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -410,13 +415,12 @@ fn start_mem_worker() {
                 let mut s = st().lock().unwrap();
                 if s.cur_sig == sig {
                     let self_name = s.cfg.self_name.trim().to_string();
-                    let opps: Vec<String> = s
+                    let my_race = s
                         .current
                         .iter()
-                        .filter(|p| !p.name.is_empty() && p.name != self_name)
-                        .map(|p| format!("{}（{}）", p.name, store::race_cn(&p.race)))
-                        .collect();
-                    let mut lines = vec![format!("本局对手：{}", opps.join(" / "))];
+                        .find(|p| !self_name.is_empty() && p.name == self_name)
+                        .map(|p| store::norm_race(&p.race))
+                        .unwrap_or("?");
                     let mut pairs = res.clone();
                     pairs.sort();
                     pairs.dedup();
@@ -432,18 +436,36 @@ fn start_mem_worker() {
                     for (_, v) in by_name.iter_mut() {
                         v.sort_by(|a, b| b.1.cmp(&a.1));
                     }
-                    if by_name.is_empty() {
-                        lines.push("内存未读到 uid".to_string());
-                    } else {
-                        for (n, v) in by_name.iter() {
-                            lines.push(format!(
-                                "内存 uid：{}  {}",
-                                n,
-                                v.iter()
-                                    .map(|(u, c)| format!("{}({}次)", u, c))
-                                    .collect::<Vec<_>>()
-                                    .join(" / ")
-                            ));
+                    let mut lines: Vec<String> = Vec::new();
+                    let opps: Vec<(String, String)> = s
+                        .current
+                        .iter()
+                        .filter(|p| !p.name.is_empty() && p.name != self_name)
+                        .map(|p| (p.name.clone(), p.race.clone()))
+                        .collect();
+                    for (opp_name, opp_race_raw) in opps {
+                        let race_cn = store::race_cn(&opp_race_raw);
+                        let opp_race = store::norm_race(&opp_race_raw);
+                        let top_uid = by_name
+                            .iter()
+                            .find(|(n, _)| n == &opp_name)
+                            .and_then(|(_, v)| v.first().map(|(u, _)| *u));
+                        match top_uid {
+                            Some(uid) => {
+                                lines.push(format!("本局对手：{}-{}（{}）", opp_name, uid, race_cn));
+                                let (h2h, mu) = s.stats.query(uid, my_race, opp_race);
+                                lines.push(h2h.format_line("历史交手"));
+                                let mu_label = if my_race != "?" && opp_race != "?" {
+                                    format!("种族对抗({}v{})", my_race, opp_race)
+                                } else {
+                                    "种族对抗".to_string()
+                                };
+                                lines.push(mu.format_line(&mu_label));
+                            }
+                            None => {
+                                lines.push(format!("本局对手：{}（{}）", opp_name, race_cn));
+                                lines.push("历史交手：内存未读到 uid".to_string());
+                            }
                         }
                     }
                     // 存成「按出现次数降序」的名字→uid，核对时优先取第一个
@@ -454,7 +476,6 @@ fn start_mem_worker() {
                         }
                     }
                     s.mem_uids = flat;
-                    lines.push("赛后录像会自动核对 uid（见同目录 log.txt）".to_string());
                     s.toast = lines;
                 }
             }
@@ -526,6 +547,111 @@ fn mem_check(res: &[(String, u32)], sig: &str) {
         store::logln("内存比对命中黑名单 → 弹出倒计时");
         post(WM_APP_ALERT);
     }
+}
+
+// ---------------- 本地历史录像战绩索引 ----------------
+
+fn replay_key(path: &std::path::Path) -> String {
+    let fname = path
+        .file_name()
+        .map(|x| x.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let (len, mtime) = std::fs::metadata(path)
+        .map(|m| {
+            let secs = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (m.len(), secs)
+        })
+        .unwrap_or((0, 0));
+    format!("{}|{}|{}", fname, len, mtime)
+}
+
+fn record_from_details(
+    path: &std::path::Path,
+    d: &replay::Details,
+    self_uid: Option<u32>,
+) -> Option<store::MatchRecord> {
+    let my_uid = self_uid.or_else(|| replay::account_uid_from_path(path))?;
+    let active: Vec<&replay::ReplayPlayer> =
+        d.players.iter().filter(|p| p.observe == 0).collect();
+    if active.len() != 2 {
+        return None;
+    }
+    let me = *active.iter().find(|p| p.uid == Some(my_uid))?;
+    let opp = *active.iter().find(|p| p.uid != Some(my_uid))?;
+    let opp_uid = opp.uid?;
+    let (win, tie) = match me.result {
+        1 => (true, false),
+        2 => (false, false),
+        3 => (false, true),
+        _ => return None,
+    };
+    Some(store::MatchRecord {
+        key: replay_key(path),
+        opp_uid,
+        my_race: store::norm_race(&me.race).to_string(),
+        opp_race: store::norm_race(&opp.race).to_string(),
+        win,
+        tie,
+    })
+}
+
+static STATS_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 建立本地交手数据表：
+/// - force = false（启动时调用）：若 stats.json 已存在则跳过，不遍历录像目录
+/// - force = true（点击界面「分析交手数据」）：重新解析所有本地录像并重建 stats.json
+fn start_stats_indexer(force: bool) {
+    if !force && store::data_dir().join("stats.json").exists() {
+        return;
+    }
+    if STATS_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if force {
+        let mut s = st().lock().unwrap();
+        s.status = "正在重新分析所有本地录像…".to_string();
+        drop(s);
+        post(WM_APP_TICK);
+    }
+    std::thread::spawn(move || {
+        let replays = replay::all_replays();
+        let total_files = replays.len();
+        let self_uid = st().lock().unwrap().cfg.self_uid;
+        let mut db = store::StatsDb::default();
+        for path in replays {
+            let key = replay_key(&path);
+            match replay::parse_details(&path) {
+                Ok(d) => {
+                    if let Some(r) = record_from_details(&path, &d, self_uid) {
+                        db.add_record(r);
+                    } else {
+                        db.mark_seen(key);
+                    }
+                }
+                Err(_) => {
+                    db.mark_seen(key);
+                }
+            }
+        }
+        let count = db.records.len();
+        store::save_stats(&db);
+        {
+            let mut s = st().lock().unwrap();
+            s.stats = db;
+            s.status = format!(
+                "交手数据分析完成：扫描 {} 个录像，记录 {} 场 1v1 对局",
+                total_files, count
+            );
+            store::logln(&s.status.clone());
+        }
+        STATS_BUSY.store(false, Ordering::SeqCst);
+        post(WM_APP_STATS_DONE);
+    });
 }
 
 // ---------------- 赛后录像 → toon 回填 ----------------
@@ -664,6 +790,14 @@ fn bind_toons(d: &replay::Details, path: &std::path::Path) {
             store::logln(&format!("录像玩家 {} 种族={} uid={}", p.name, p.race, uid));
         }
     }
+    // 将本局结果增量写入历史战绩表
+    let mut stats_snapshot: Option<store::StatsDb> = None;
+    if let Some(rec) = record_from_details(path, d, s.cfg.self_uid) {
+        if !s.stats.is_seen(&rec.key) {
+            s.stats.add_record(rec);
+            stats_snapshot = Some(s.stats.clone());
+        }
+    }
     let snapshot = if changed { s.list.clone() } else { Vec::new() };
     let cfg_snapshot = if cfg_changed { Some(s.cfg.clone()) } else { None };
     if !msgs.is_empty() {
@@ -676,6 +810,9 @@ fn bind_toons(d: &replay::Details, path: &std::path::Path) {
     }
     if let Some(c) = cfg_snapshot {
         store::save_config(&c);
+    }
+    if let Some(st_db) = stats_snapshot {
+        store::save_stats(&st_db);
     }
 }
 
@@ -1226,6 +1363,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARA
                462, 96, 128, 28, ID_DEL, font);
             mk(hwnd, "BUTTON", "清空黑名单", e_child | BS_PUSHBUTTON as DWORD, 0,
                462, 132, 128, 28, ID_CLEAR, font);
+            mk(hwnd, "BUTTON", "分析交手数据", e_child | BS_PUSHBUTTON as DWORD, 0,
+               462, 178, 128, 28, ID_STATS, font);
             // 热键设置
             mk(hwnd, "STATIC", "标记热键：", e_child, 0, 12, 318, 76, 22, 0, font);
             mk(hwnd, "EDIT", "", e_child | WS_BORDER, WS_EX_CLIENTEDGE,
@@ -1269,6 +1408,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARA
                 ID_MARK => do_mark(hwnd),
                 ID_DEL => do_delete(hwnd),
                 ID_CLEAR => do_clear(hwnd),
+                ID_STATS => {
+                    if !STATS_BUSY.load(Ordering::SeqCst) {
+                        let btn = GetDlgItem(hwnd, ID_STATS);
+                        EnableWindow(btn, 0);
+                        set_text(btn, "正在分析…");
+                        start_stats_indexer(true);
+                    }
+                }
                 ID_SELF => {
                     if code == EN_KILLFOCUS as i32 {
                         read_ui(hwnd);
@@ -1380,6 +1527,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARA
             show_toast();
             0
         }
+        WM_APP_STATS_DONE => {
+            let btn = GetDlgItem(hwnd, ID_STATS);
+            EnableWindow(btn, 1);
+            set_text(btn, "分析交手数据");
+            update_status(hwnd);
+            0
+        }
         WM_CLOSE => {
             read_ui(hwnd);
             PostQuitMessage(0);
@@ -1448,6 +1602,7 @@ fn main() {
         }
         start_poller();
         start_mem_worker();
+        start_stats_indexer(false);
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);

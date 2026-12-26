@@ -4,6 +4,7 @@
 # Local runtime / personal data (contains player names, uids, match history)
 config.json
 blacklist.json
+stats.json
 log.txt
 
 # Compiled binaries and release packages (upload to GitHub Releases instead)

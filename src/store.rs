@@ -201,3 +201,148 @@ pub fn logln(msg: &str) {
         let _ = writeln!(f, "{} {}", now_str(), msg);
     }
 }
+
+/// 将接口/录像中的多语言种族名归一化为单字母：T / Z / P / R
+pub fn norm_race(r: &str) -> &'static str {
+    let t = r.trim();
+    match t {
+        "Terr" | "Terran" | "T" | "人族" | "人类" => "T",
+        "Zerg" | "Z" | "虫族" | "异虫" => "Z",
+        "Prot" | "Protoss" | "P" | "神族" | "星灵" => "P",
+        "Rand" | "Random" | "R" | "随机" => "R",
+        _ => {
+            let lo = t.to_ascii_lowercase();
+            if lo.starts_with("terr") {
+                "T"
+            } else if lo.starts_with("zerg") {
+                "Z"
+            } else if lo.starts_with("prot") {
+                "P"
+            } else if lo.starts_with("rand") {
+                "R"
+            } else {
+                "?"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MatchRecord {
+    pub key: String,
+    pub opp_uid: u32,
+    #[serde(default)]
+    pub my_race: String,
+    #[serde(default)]
+    pub opp_race: String,
+    #[serde(default)]
+    pub win: bool,
+    #[serde(default)]
+    pub tie: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct StatsDb {
+    #[serde(default)]
+    pub records: Vec<MatchRecord>,
+    /// 已经扫描过的录像 key（含非 1v1 / 无效录像，避免每次启动重复解析）
+    #[serde(default)]
+    pub seen: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecordSummary {
+    pub wins: usize,
+    pub losses: usize,
+    pub ties: usize,
+}
+
+impl RecordSummary {
+    pub fn total(&self) -> usize {
+        self.wins + self.losses + self.ties
+    }
+    pub fn format_line(&self, label: &str) -> String {
+        let total = self.total();
+        if total == 0 {
+            return format!("{}：暂无记录", label);
+        }
+        let decided = self.wins + self.losses;
+        let rate = if decided > 0 {
+            format!("{:.0}%", self.wins as f64 * 100.0 / decided as f64)
+        } else {
+            "-".to_string()
+        };
+        if self.ties > 0 {
+            format!(
+                "{}：{} 场 · 胜率 {}（{}胜{}负{}平）",
+                label, total, rate, self.wins, self.losses, self.ties
+            )
+        } else {
+            format!(
+                "{}：{} 场 · 胜率 {}（{}胜{}负）",
+                label, total, rate, self.wins, self.losses
+            )
+        }
+    }
+}
+
+impl StatsDb {
+    pub fn is_seen(&self, key: &str) -> bool {
+        self.seen.iter().any(|k| k == key)
+    }
+
+    pub fn mark_seen(&mut self, key: String) {
+        if !self.is_seen(&key) {
+            self.seen.push(key);
+        }
+    }
+
+    pub fn add_record(&mut self, rec: MatchRecord) {
+        if !self.records.iter().any(|r| r.key == rec.key) {
+            self.mark_seen(rec.key.clone());
+            self.records.push(rec);
+        }
+    }
+
+    /// 返回 (与该对手全部交手战绩, 与该对手当前种族对抗战绩)
+    pub fn query(&self, opp_uid: u32, my_race: &str, opp_race: &str) -> (RecordSummary, RecordSummary) {
+        let mr = norm_race(my_race);
+        let or = norm_race(opp_race);
+        let mut h2h = RecordSummary::default();
+        let mut mu = RecordSummary::default();
+        for r in self.records.iter().filter(|r| r.opp_uid == opp_uid) {
+            if r.tie {
+                h2h.ties += 1;
+            } else if r.win {
+                h2h.wins += 1;
+            } else {
+                h2h.losses += 1;
+            }
+            if r.my_race == mr && r.opp_race == or {
+                if r.tie {
+                    mu.ties += 1;
+                } else if r.win {
+                    mu.wins += 1;
+                } else {
+                    mu.losses += 1;
+                }
+            }
+        }
+        (h2h, mu)
+    }
+}
+
+pub fn load_stats() -> StatsDb {
+    let p = data_dir().join("stats.json");
+    fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<StatsDb>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_stats(db: &StatsDb) {
+    let p = data_dir().join("stats.json");
+    if let Ok(s) = serde_json::to_string(db) {
+        let _ = fs::write(p, s);
+    }
+}
