@@ -1,0 +1,21 @@
+[package]
+name = "sc2guard"
+version = "0.1.0"
+edition = "2021"
+description = "星际争霸2 黑名单守护：Ctrl+F11 标记作弊玩家，再次遇到自动提醒/投降"
+
+[dependencies]
+flate2 = "1.1.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winapi = { version = "0.3", features = [
+    "winuser", "wingdi", "winbase", "winerror", "minwindef", "windef", "basetsd",
+    "libloaderapi", "processthreadsapi", "synchapi", "handleapi", "wincon", "sysinfoapi",
+    "memoryapi", "winnt", "tlhelp32",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"
+strip = true
