@@ -1,6 +1,6 @@
 [package]
 name = "sc2guard"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "星际争霸2 黑名单守护：Ctrl+F11 标记作弊玩家，再次遇到自动提醒/投降"
 

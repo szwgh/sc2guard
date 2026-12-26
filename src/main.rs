@@ -238,6 +238,7 @@ fn handle_state(gs: api::GameState) {
     let first = !s.baseline_done;
     if sig != s.cur_sig {
         s.cur_sig = sig.clone();
+        s.mem_uids.clear();
         store::logln(&format!(
             "新对局: {} | t={:.0} | results={:?}",
             sig,
@@ -400,9 +401,10 @@ unsafe fn show_toast() {
 fn start_mem_worker() {
     std::thread::spawn(|| {
         let mut checked_sig = String::new();
+        let mut attempts: u32 = 0;
         loop {
             std::thread::sleep(Duration::from_millis(800));
-            let (live, sig, names) = {
+            let (live, sig, names, self_name) = {
                 let s = st().lock().unwrap();
                 (
                     s.live,
@@ -412,17 +414,46 @@ fn start_mem_worker() {
                         .filter(|p| !p.name.is_empty())
                         .map(|p| p.name.clone())
                         .collect::<Vec<String>>(),
+                    s.cfg.self_name.trim().to_string(),
                 )
             };
-            if !live || sig == checked_sig || names.is_empty() {
+            if !live {
+                // 对局结束时清空状态，确保下一把（哪怕是重排同一个对手）也会重新扫描
+                checked_sig.clear();
+                attempts = 0;
                 continue;
             }
-            checked_sig = sig.clone();
+            if sig != checked_sig {
+                checked_sig = sig.clone();
+                attempts = 0;
+            }
+            if attempts >= 3 || names.is_empty() {
+                continue;
+            }
+            attempts += 1;
             let pid = match mem::find_pid("SC2_x64.exe") {
                 Some(p) => p,
                 None => continue,
             };
+            if attempts > 1 {
+                // 首次未扫到对手 uid（可能刚进图内存尚未就绪），稍等再重试
+                std::thread::sleep(Duration::from_millis(2000));
+                let still_same = {
+                    let s = st().lock().unwrap();
+                    s.live && s.cur_sig == sig
+                };
+                if !still_same {
+                    continue;
+                }
+            }
             let res = mem::find_name_uids(pid, &names);
+            let found_opp = res.iter().any(|(n, _)| n != &self_name);
+            if !found_opp && attempts < 3 {
+                store::logln(&format!("局中内存第 {} 次未读到对手 uid，稍后重试", attempts));
+                continue;
+            }
+            // 已找到对手 uid 或已达到最大重试次数，结束本局扫描
+            attempts = 3;
             {
                 let mut s = st().lock().unwrap();
                 if s.cur_sig == sig {
@@ -1581,7 +1612,7 @@ fn main() {
     unsafe {
         SetProcessDPIAware();
         let first_run = !store::data_dir().join("config.json").exists();
-        store::logln("=== sc2guard 启动 ===");
+        store::logln(&format!("=== sc2guard v{} 启动 ===", env!("CARGO_PKG_VERSION")));
         let hinst = GetModuleHandleW(null());
         let cls = wide(CLASS_MAIN);
         let mut wc: WNDCLASSW = zeroed();
