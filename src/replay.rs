@@ -256,6 +256,10 @@ pub struct ReplayPlayer {
     pub name: String,
     pub race: String,
     pub uid: Option<u32>,
+    /// 2 = 人类玩家，3 = 电脑/AI
+    pub control: u8,
+    /// 队伍编号（合作任务两人同队）
+    pub team_id: u8,
     /// 0 = 参战玩家，非 0 = 观察者
     pub observe: u8,
     /// 0 = 未知，1 = 胜，2 = 负，3 = 平
@@ -265,6 +269,7 @@ pub struct ReplayPlayer {
 #[derive(Debug, Clone)]
 pub struct Details {
     pub map: String,
+    pub is_blizzard_map: bool,
     pub players: Vec<ReplayPlayer>,
 }
 
@@ -277,6 +282,10 @@ pub fn parse_details(path: &Path) -> Result<Details, String> {
 
     let players_val = get(&root, 0).ok_or_else(|| "replay.details 结构异常".to_string())?;
     let map = get(&root, 1).map(as_str).unwrap_or_default();
+    let is_blizzard_map = get(&root, 10)
+        .and_then(as_u64)
+        .map(|v| v != 0)
+        .unwrap_or(false);
 
     let mut players = Vec::new();
     if let Val::Array(list) = players_val {
@@ -288,6 +297,8 @@ pub fn parse_details(path: &Path) -> Result<Details, String> {
                 .and_then(|t| get(t, 4))
                 .and_then(as_u64)
                 .map(|v| v as u32);
+            let control = get(p, 4).and_then(as_u64).unwrap_or(0) as u8;
+            let team_id = get(p, 5).and_then(as_u64).unwrap_or(0) as u8;
             let observe = get(p, 7).and_then(as_u64).unwrap_or(0) as u8;
             let result = get(p, 8).and_then(as_u64).unwrap_or(0) as u8;
             if !name.is_empty() {
@@ -295,6 +306,8 @@ pub fn parse_details(path: &Path) -> Result<Details, String> {
                     name,
                     race,
                     uid,
+                    control,
+                    team_id,
                     observe,
                     result,
                 });
@@ -304,7 +317,11 @@ pub fn parse_details(path: &Path) -> Result<Details, String> {
     if players.is_empty() {
         return Err("录像里没有玩家信息".to_string());
     }
-    Ok(Details { map, players })
+    Ok(Details {
+        map,
+        is_blizzard_map,
+        players,
+    })
 }
 
 /// 从录像路径里推出自己的账号 uid。

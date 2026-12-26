@@ -208,9 +208,21 @@ fn handle_state(gs: api::GameState) {
         post(WM_APP_TICK);
         return;
     }
-    if gs.players.len() < 2 {
+    if gs.players.len() != 2
+        || gs
+            .players
+            .iter()
+            .any(|p| p.ptype.eq_ignore_ascii_case("computer"))
+    {
         s.live = false;
-        s.status = format!("已连接星际2 · 等待开局（当前 {} 人）", gs.players.len());
+        s.status = if gs.players.len() < 2 {
+            format!("已连接星际2 · 等待开局（当前 {} 人）", gs.players.len())
+        } else {
+            format!(
+                "非 1v1 玩家对战（{} 人/含AI），不参与统计",
+                gs.players.len()
+            )
+        };
         drop(s);
         post(WM_APP_TICK);
         return;
@@ -575,15 +587,33 @@ fn record_from_details(
     d: &replay::Details,
     self_uid: Option<u32>,
 ) -> Option<store::MatchRecord> {
+    // 排除自定义/游乐场地图（如星际酒馆等）
+    if !d.is_blizzard_map {
+        return None;
+    }
     let my_uid = self_uid.or_else(|| replay::account_uid_from_path(path))?;
     let active: Vec<&replay::ReplayPlayer> =
         d.players.iter().filter(|p| p.observe == 0).collect();
+    // 目前只统计 1v1 对战（排除 2v2 / 3v3 / 4v4 / 多人模式）
     if active.len() != 2 {
+        return None;
+    }
+    // 两名参战者必须都是人类玩家（排除 AI、战役、合作任务电脑）
+    if !active.iter().all(|p| p.control == 2) {
         return None;
     }
     let me = *active.iter().find(|p| p.uid == Some(my_uid))?;
     let opp = *active.iter().find(|p| p.uid != Some(my_uid))?;
     let opp_uid = opp.uid?;
+    if opp_uid == 0 || me.team_id == opp.team_id {
+        // 排除同队合作任务
+        return None;
+    }
+    let my_race = store::norm_race(&me.race);
+    let opp_race = store::norm_race(&opp.race);
+    if my_race == "?" || opp_race == "?" {
+        return None;
+    }
     let (win, tie) = match me.result {
         1 => (true, false),
         2 => (false, false),
@@ -593,8 +623,8 @@ fn record_from_details(
     Some(store::MatchRecord {
         key: replay_key(path),
         opp_uid,
-        my_race: store::norm_race(&me.race).to_string(),
-        opp_race: store::norm_race(&opp.race).to_string(),
+        my_race: my_race.to_string(),
+        opp_race: opp_race.to_string(),
         win,
         tie,
     })
@@ -603,18 +633,19 @@ fn record_from_details(
 static STATS_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 建立本地交手数据表：
-/// - force = false（启动时调用）：若 stats.json 已存在则跳过，不遍历录像目录
+/// - force = false（启动时调用）：若 stats.json 已存在且 schema 为最新则跳过，不遍历录像目录
 /// - force = true（点击界面「分析交手数据」）：重新解析所有本地录像并重建 stats.json
 fn start_stats_indexer(force: bool) {
-    if !force && store::data_dir().join("stats.json").exists() {
+    let need_upgrade = st().lock().unwrap().stats.schema < store::STATS_SCHEMA;
+    if !force && store::data_dir().join("stats.json").exists() && !need_upgrade {
         return;
     }
     if STATS_BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
-    if force {
+    if force || need_upgrade {
         let mut s = st().lock().unwrap();
-        s.status = "正在重新分析所有本地录像…".to_string();
+        s.status = "正在重新分析所有本地 1v1 对战录像…".to_string();
         drop(s);
         post(WM_APP_TICK);
     }
@@ -622,7 +653,10 @@ fn start_stats_indexer(force: bool) {
         let replays = replay::all_replays();
         let total_files = replays.len();
         let self_uid = st().lock().unwrap().cfg.self_uid;
-        let mut db = store::StatsDb::default();
+        let mut db = store::StatsDb {
+            schema: store::STATS_SCHEMA,
+            ..Default::default()
+        };
         for path in replays {
             let key = replay_key(&path);
             match replay::parse_details(&path) {

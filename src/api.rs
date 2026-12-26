@@ -12,7 +12,6 @@ pub struct Player {
     #[serde(default)]
     pub name: String,
     #[serde(default, rename = "type")]
-    #[allow(dead_code)]
     pub ptype: String,
     #[serde(default)]
     pub race: String,

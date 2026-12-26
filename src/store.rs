@@ -241,8 +241,12 @@ pub struct MatchRecord {
     pub tie: bool,
 }
 
+pub const STATS_SCHEMA: u32 = 2;
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct StatsDb {
+    #[serde(default)]
+    pub schema: u32,
     #[serde(default)]
     pub records: Vec<MatchRecord>,
     /// 已经扫描过的录像 key（含非 1v1 / 无效录像，避免每次启动重复解析）
