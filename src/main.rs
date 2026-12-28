@@ -180,10 +180,12 @@ fn start_poller() {
             Ok(gs) => handle_state(gs),
             Err(e) => {
                 let mut s = st().lock().unwrap();
-                let changed = s.connected || s.status != e;
+                let changed = s.connected || s.live || s.status != e;
                 s.connected = false;
+                s.live = false;
                 s.current.clear();
                 s.cur_sig.clear();
+                s.mem_uids.clear();
                 s.status = e;
                 drop(s);
                 if changed {
@@ -400,8 +402,9 @@ unsafe fn show_toast() {
 
 fn start_mem_worker() {
     std::thread::spawn(|| {
+        const RETRY_DELAYS_MS: [u64; 6] = [0, 2000, 3000, 5000, 8000, 12000];
         let mut checked_sig = String::new();
-        let mut attempts: u32 = 0;
+        let mut attempts: usize = 0;
         loop {
             std::thread::sleep(Duration::from_millis(800));
             let (live, sig, names, self_name) = {
@@ -418,7 +421,7 @@ fn start_mem_worker() {
                 )
             };
             if !live {
-                // 对局结束时清空状态，确保下一把（哪怕是重排同一个对手）也会重新扫描
+                // 对局结束或断连时清空状态，确保下一把（哪怕挂机很久后重排同一对手）也会重新扫描
                 checked_sig.clear();
                 attempts = 0;
                 continue;
@@ -427,17 +430,20 @@ fn start_mem_worker() {
                 checked_sig = sig.clone();
                 attempts = 0;
             }
-            if attempts >= 3 || names.is_empty() {
+            if attempts >= RETRY_DELAYS_MS.len() || names.is_empty() {
                 continue;
             }
+            let delay = RETRY_DELAYS_MS[attempts];
             attempts += 1;
             let pid = match mem::find_pid("SC2_x64.exe") {
                 Some(p) => p,
-                None => continue,
+                None => {
+                    store::logln("局中内存扫描：未找到 SC2_x64.exe 进程");
+                    continue;
+                }
             };
-            if attempts > 1 {
-                // 首次未扫到对手 uid（可能刚进图内存尚未就绪），稍等再重试
-                std::thread::sleep(Duration::from_millis(2000));
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
                 let still_same = {
                     let s = st().lock().unwrap();
                     s.live && s.cur_sig == sig
@@ -448,12 +454,18 @@ fn start_mem_worker() {
             }
             let res = mem::find_name_uids(pid, &names);
             let found_opp = res.iter().any(|(n, _)| n != &self_name);
-            if !found_opp && attempts < 3 {
-                store::logln(&format!("局中内存第 {} 次未读到对手 uid，稍后重试", attempts));
+            if !found_opp && attempts < RETRY_DELAYS_MS.len() {
+                store::logln(&format!(
+                    "局中内存第 {}/{} 次未读到对手 uid (pid={} names={:?})，稍后重试",
+                    attempts,
+                    RETRY_DELAYS_MS.len(),
+                    pid,
+                    names
+                ));
                 continue;
             }
             // 已找到对手 uid 或已达到最大重试次数，结束本局扫描
-            attempts = 3;
+            attempts = RETRY_DELAYS_MS.len();
             {
                 let mut s = st().lock().unwrap();
                 if s.cur_sig == sig {

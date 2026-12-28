@@ -109,7 +109,7 @@ fn scan_range(pid: u32, start: usize, end: usize, needles: &[(String, Vec<u8>)])
             }
             let base = mbi.BaseAddress as usize;
             let size = mbi.RegionSize;
-            if mbi.State == MEM_COMMIT && readable(mbi.Protect) && size <= 0x2000_0000 {
+            if mbi.State == MEM_COMMIT && readable(mbi.Protect) && size <= 0x4000_0000 {
                 let mut off = 0usize;
                 while off < size {
                     let ln = chunk.min(size - off);
