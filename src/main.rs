@@ -407,7 +407,7 @@ fn start_mem_worker() {
         let mut attempts: usize = 0;
         loop {
             std::thread::sleep(Duration::from_millis(800));
-            let (live, sig, names, self_name) = {
+            let (live, sig, names, self_name, self_uid) = {
                 let s = st().lock().unwrap();
                 (
                     s.live,
@@ -418,6 +418,7 @@ fn start_mem_worker() {
                         .map(|p| p.name.clone())
                         .collect::<Vec<String>>(),
                     s.cfg.self_name.trim().to_string(),
+                    s.cfg.self_uid,
                 )
             };
             if !live {
@@ -453,7 +454,11 @@ fn start_mem_worker() {
                 }
             }
             let res = mem::find_name_uids(pid, &names);
-            let found_opp = res.iter().any(|(n, _)| n != &self_name);
+            let is_opp = |n: &String, u: &u32| match self_uid {
+                Some(su) => *u != su,
+                None => n != &self_name,
+            };
+            let found_opp = res.iter().any(|(n, u)| is_opp(n, u));
             if !found_opp && attempts < RETRY_DELAYS_MS.len() {
                 store::logln(&format!(
                     "局中内存第 {}/{} 次未读到对手 uid (pid={} names={:?})，稍后重试",
@@ -470,6 +475,9 @@ fn start_mem_worker() {
                 let mut s = st().lock().unwrap();
                 if s.cur_sig == sig {
                     let self_name = s.cfg.self_name.trim().to_string();
+                    let self_uid = s.cfg.self_uid;
+                    let same_name_mirror = !self_name.is_empty()
+                        && s.current.iter().filter(|p| p.name == self_name).count() >= 2;
                     let my_race = s
                         .current
                         .iter()
@@ -479,9 +487,12 @@ fn start_mem_worker() {
                     let mut pairs = res.clone();
                     pairs.sort();
                     pairs.dedup();
-                    // 同名可能有多个候选（重名/残留），按出现次数从高到低排
+                    // 同名可能有多个候选（重名/残留/条形码内战），按出现次数从高到低排
                     let mut by_name: Vec<(String, Vec<(u32, usize)>)> = Vec::new();
-                    for (n, u) in pairs.iter().filter(|(n, _)| n != &self_name) {
+                    for (n, u) in pairs.iter().filter(|(n, u)| match self_uid {
+                        Some(su) => *u != su,
+                        None => n != &self_name,
+                    }) {
                         let cnt = res.iter().filter(|(a, b)| a == n && b == u).count();
                         match by_name.iter_mut().find(|(x, _)| x == n) {
                             Some((_, v)) => v.push((*u, cnt)),
@@ -492,12 +503,21 @@ fn start_mem_worker() {
                         v.sort_by(|a, b| b.1.cmp(&a.1));
                     }
                     let mut lines: Vec<String> = Vec::new();
-                    let opps: Vec<(String, String)> = s
-                        .current
-                        .iter()
-                        .filter(|p| !p.name.is_empty() && p.name != self_name)
-                        .map(|p| (p.name.clone(), p.race.clone()))
-                        .collect();
+                    let opps: Vec<(String, String)> = if same_name_mirror {
+                        // 条形码内战：双方同名，保留一位作为对手展示（并标注 uid）
+                        s.current
+                            .iter()
+                            .filter(|p| !p.name.is_empty())
+                            .nth(1)
+                            .map(|p| vec![(p.name.clone(), p.race.clone())])
+                            .unwrap_or_default()
+                    } else {
+                        s.current
+                            .iter()
+                            .filter(|p| !p.name.is_empty() && p.name != self_name)
+                            .map(|p| (p.name.clone(), p.race.clone()))
+                            .collect()
+                    };
                     for (opp_name, opp_race_raw) in opps {
                         let race_cn = store::race_cn(&opp_race_raw);
                         let opp_race = store::norm_race(&opp_race_raw);
@@ -507,10 +527,14 @@ fn start_mem_worker() {
                             .and_then(|(_, v)| v.first().map(|(u, _)| *u));
                         match top_uid {
                             Some(uid) => {
-                                lines.push(format!("本局对手：{}-{}（{}）", opp_name, uid, race_cn));
+                                if same_name_mirror {
+                                    lines.push(format!("本局对手：{}-{}（同名对手）", opp_name, uid));
+                                } else {
+                                    lines.push(format!("本局对手：{}-{}（{}）", opp_name, uid, race_cn));
+                                }
                                 let (h2h, mu) = s.stats.query(uid, my_race, opp_race);
                                 lines.push(h2h.format_line("历史交手"));
-                                let mu_label = if my_race != "?" && opp_race != "?" {
+                                let mu_label = if !same_name_mirror && my_race != "?" && opp_race != "?" {
                                     format!("种族对抗({}v{})", my_race, opp_race)
                                 } else {
                                     "种族对抗".to_string()
@@ -564,7 +588,10 @@ fn mem_check(res: &[(String, u32)], sig: &str) {
     let mut pairs: Vec<(String, u32)> = res.to_vec();
     let self_name = s.cfg.self_name.trim().to_string();
     let self_uid = s.cfg.self_uid;
-    pairs.retain(|(n, u)| n != &self_name && Some(*u) != self_uid);
+    pairs.retain(|(n, u)| match self_uid {
+        Some(su) => *u != su,
+        None => n != &self_name,
+    });
     pairs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     pairs.dedup();
     if pairs.is_empty() {
@@ -733,6 +760,15 @@ fn start_stats_indexer(force: bool) {
 
 // ---------------- 赛后录像 → toon 回填 ----------------
 
+/// 去掉录像玩家名前的战队标签，如 "&lt;EFC&gt;<sp/>Climax" -> "Climax"
+fn strip_clan_tag(name: &str) -> &str {
+    if let Some(pos) = name.rfind("<sp/>") {
+        name[pos + 5..].trim()
+    } else {
+        name.trim()
+    }
+}
+
 fn spawn_replay_bind(names: Vec<String>, sig: String) {
     std::thread::spawn(move || {
         // 录像要等游戏写盘，多试几次
@@ -749,9 +785,9 @@ fn spawn_replay_bind(names: Vec<String>, sig: String) {
                     continue;
                 }
             };
-            let got: Vec<String> = d.players.iter().map(|p| p.name.clone()).collect();
-            // 录像里的玩家必须和刚结束那局一致，否则说明还没写出本局录像
-            if !names.iter().all(|n| got.contains(n)) {
+            let got: Vec<&str> = d.players.iter().map(|p| strip_clan_tag(&p.name)).collect();
+            // 录像里的玩家必须和刚结束那局一致（去除战队标签后比较），否则说明还没写出本局录像
+            if !names.iter().all(|n| got.iter().any(|g| g == &n.trim())) {
                 continue;
             }
             store::logln(&format!(
@@ -799,9 +835,14 @@ fn bind_toons(d: &replay::Details, path: &std::path::Path) {
     }
     let self_name = s.cfg.self_name.trim().to_string();
     for p in d.players.iter() {
-        if !self_name.is_empty() && p.name == self_name {
+        let clean_name = strip_clan_tag(&p.name);
+        let is_self = match (s.cfg.self_uid, p.uid) {
+            (Some(su), Some(pu)) => su == pu,
+            _ => !self_name.is_empty() && clean_name == self_name,
+        };
+        if is_self {
             if let Some(u) = p.uid {
-                if let Some((_, mu)) = s.mem_uids.iter().find(|(n, _)| n == &p.name) {
+                if let Some((_, mu)) = s.mem_uids.iter().find(|(n, _)| n == clean_name) {
                     store::logln(&format!(
                         "你自己 uid 交叉核对：内存首选={} 录像={} {}",
                         mu,
@@ -825,14 +866,14 @@ fn bind_toons(d: &replay::Details, path: &std::path::Path) {
         let cands: Vec<u32> = s
             .mem_uids
             .iter()
-            .filter(|(n, _)| n == &p.name)
+            .filter(|(n, _)| n == clean_name)
             .map(|(_, u)| *u)
             .collect();
         if !cands.is_empty() {
             if cands.contains(&uid) {
                 store::logln(&format!(
                     "uid 交叉核对一致：{}={}（内存候选 {:?}，排第{}）",
-                    p.name,
+                    clean_name,
                     uid,
                     cands,
                     cands.iter().position(|x| *x == uid).map(|i| i + 1).unwrap_or(0)
@@ -840,25 +881,25 @@ fn bind_toons(d: &replay::Details, path: &std::path::Path) {
             } else {
                 msgs.push(format!(
                     "⚠ 内存候选里没有录像 uid：「{}」内存={:?}，录像={}",
-                    p.name, cands, uid
+                    clean_name, cands, uid
                 ));
                 store::logln(&format!(
                     "uid 交叉核对不一致：{} 内存候选={:?} 录像={}",
-                    p.name, cands, uid
+                    clean_name, cands, uid
                 ));
             }
         }
-        if let Some(e) = s.list.iter_mut().find(|e| e.matches(&p.name)) {
+        if let Some(e) = s.list.iter_mut().find(|e| e.matches(clean_name)) {
             match e.toon_uid {
                 None => {
                     e.toon_uid = Some(uid);
                     changed = true;
-                    msgs.push(format!("已绑定「{}」账号 uid={}", p.name, uid));
+                    msgs.push(format!("已绑定「{}」账号 uid={}", clean_name, uid));
                 }
                 Some(old) if old != uid => {
                     msgs.push(format!(
                         "⚠ 同名不同人：「{}」之前 uid={}，本局 uid={}",
-                        p.name, old, uid
+                        clean_name, old, uid
                     ));
                 }
                 _ => {}
